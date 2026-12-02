@@ -4,8 +4,10 @@ import queue
 import numpy as np
 import numpy.typing as npt
 import matplotlib.pyplot as plt
-from threading import Thread, Lock
 
+from threading import Thread, Lock
+from enum import Enum
+from itertools import combinations
 
 # multithreading global constants
 THREAD_POOL_SIZE: int = 4
@@ -19,7 +21,7 @@ RIGHT_SIDE_XPOS: int = 384
 
 # program parameters
 DETECTOR = 5
-ADC_THRESHOLD = 500 * 15
+ADC_THRESHOLD = 0
 PLANE_X = 0
 PLANE_Y = 1
 
@@ -34,7 +36,54 @@ BRANCHES: list[str] = ["evtID", "detID", "planeID", "strip"] + [f"adc{i}" for i 
 # matplotlib visualization variables
 GRID = np.zeros((768, 768))
 GRID_LOCK = Lock()
-PLANAR_GRID = np.zeros((384, 384))
+PLANAR_GRID = np.zeros((128, 128))
+
+# mappings and directions
+APV8_EVEN = lambda n: n // 2
+APV8_ODD = lambda n: (abs(n - 128) // 2) + 64 
+APV9_EVEN = lambda n: n // 2 + 64
+APV9_ODD = lambda n: (abs(n - 128) // 2)
+APV12_EVEN = lambda n: (abs(n  - 126) // 2)
+APV12_ODD = lambda n: ((n - 1) // 2) + 64
+APV13_EVEN = lambda n:(abs(n - 126) // 2) +64
+APV13_ODD = lambda n: (n - 1) // 2
+
+MAPPINGS = {
+    (0, True) : APV8_EVEN,
+    (0, False) : APV8_ODD,
+    (1, True) : APV9_EVEN,
+    (1, False) : APV9_ODD,
+    (2, True) : APV8_EVEN,
+    (2, False) : APV8_ODD,
+    (4, True) : APV12_EVEN,
+    (4, False) : APV12_ODD,
+    (5, True) : APV13_EVEN,
+    (5, False) : APV13_ODD,
+    (6, True) : APV12_EVEN,
+    (6, False) : APV12_ODD
+}
+
+class Direction(Enum):
+    NULL = 0
+    UP_RIGHT = 1
+    UP_LEFT = 2
+    DOWN_RIGHT = 3
+    DOWN_LEFT = 4
+
+UP_RIGHT = np.array([1, 1])
+UP_LEFT = np.array([-1, 1])
+DOWN_RIGHT = np.array([1, -1])
+DOWN_LEFT = np.array([-1, -1])
+
+def direction_to_enum(dir):
+    if all(dir == UP_RIGHT): return Direction.UP_RIGHT
+    if all(dir == UP_LEFT): return Direction.UP_LEFT
+    if all(dir == DOWN_RIGHT): return Direction.DOWN_RIGHT
+    if all(dir == DOWN_LEFT): return Direction.DOWN_LEFT
+    return Direction.NULL
+
+INTERSECTING_PAIRS = {(Direction.UP_RIGHT, Direction.DOWN_RIGHT), (Direction.UP_LEFT, Direction.DOWN_LEFT), (Direction.UP_RIGHT, Direction.UP_LEFT), (Direction.DOWN_RIGHT, Direction.DOWN_LEFT), 
+                      (Direction.DOWN_RIGHT, Direction.UP_RIGHT), (Direction.DOWN_LEFT, Direction.UP_LEFT), (Direction.UP_LEFT, Direction.UP_RIGHT), (Direction.DOWN_LEFT, Direction.DOWN_RIGHT)}
 
 def get_apv(strip: int) -> int:
     return strip // APV_OFFSET
@@ -45,7 +94,7 @@ def get_xy(apv_a: int,
            mapped_strip_b: int, 
            dir_a: npt.NDArray[np.int32], 
            dir_b: npt.NDArray[np.int32]
-) -> tuple[int, int] | None:
+) -> tuple[int, int]:
 
         D = np.array([
             [dir_a[0], -dir_b[0]],
@@ -59,16 +108,13 @@ def get_xy(apv_a: int,
 
         p = np.array([xb - xa, yb - ya])
 
-        try:
-            s_t = np.linalg.solve(D, p)
-        except np.linalg.LinAlgError:
-            return None
+        s_t = np.linalg.solve(D, p)
 
         l1 = np.array([xa, ya]) + s_t[0] * dir_a 
         l2 = np.array([xb, yb]) + s_t[1] * dir_b 
         assert np.allclose(l1, l2)
 
-        return l1 * 2
+        return (l1[0], l1[1])
      
 
 def job_planar(df, start, end):
@@ -113,7 +159,36 @@ def job_planar(df, start, end):
                 GRID_LOCK.release()
 
 # TODO
+
+def check_bounds(xy):
+    return  xy[0] >= 0 and xy[0] < 384 and xy[1] >= 0 and xy[1] < 384
+
+def get_direction(global_mapping_y, apv):
+    if apv < 4:
+        if global_mapping_y % 2 == 0: return UP_RIGHT
+        else: return DOWN_RIGHT
+    elif apv >=4: 
+        if global_mapping_y % 2 == 0: return UP_LEFT
+        else: return DOWN_LEFT
+
+    return DOWN_LEFT
+
+def global_mapping_y(local_unmapped, apv):
+    f = MAPPINGS[(apv, local_unmapped % 2 == 0)]
+    local_mapped = f(local_unmapped)
+
+    if apv < 4:
+        return local_mapped + (apv * APV_OFFSET)
+    return local_unmapped + ((apv * APV_OFFSET)) - (4 * APV_OFFSET)
+
 def job_cylindrical(df, start, end):
+    good_events = 0
+    bad_events = 0
+    good_strips = 0
+    bad_strips = 0
+    average_strips = 0
+    total_strips = 0
+
     for event in range(start, end):
         adcs = [df[f"adc{i}"][event] for i in range(15)]
         strips = df["strip"][event]
@@ -121,42 +196,60 @@ def job_cylindrical(df, start, end):
         planes = df["planeID"][event]
         event_hit_amount = len(strips)
 
+        
+
         det_indices = [i for i in range(event_hit_amount) if dets[i] == DETECTOR]
 
         if len(det_indices) <= 0:
+            bad_events += 1
             continue
 
-        planes_x_indices = []
-        planes_y_indices = []
+        index_combinations = combinations(det_indices, 2)
 
-        for x in det_indices:
-            if planes[x] == PLANE_X:
-                planes_x_indices.append(x)
-            else:
-                planes_y_indices.append(x)
+        for i, j in index_combinations:
 
-        if len(planes_x_indices) <= 0 or len(planes_y_indices) <= 0:
-            continue
+            adcs_i = [adcs[k][i] for k in range(15)]
+            adcs_j = [adcs[k][j] for k in range(15)]
 
-        for i in planes_x_indices:
-            for j in planes_y_indices:
-                x = strips[i]
-                y = strips[j]
-                adcs_i = [adcs[k][i] for k in range(15)]
-                adcs_j = [adcs[k][j] for k in range(15)]
+            if sum(adcs_i) < ADC_THRESHOLD  and sum(adcs_j) < ADC_THRESHOLD:
+                continue
 
-                if sum(adcs_i) < ADC_THRESHOLD  and sum(adcs_j) < ADC_THRESHOLD:
-                    continue
+            strip_i = strips[i]
+            strip_j = strips[j]
+            apv_i = get_apv(strip_i)
+            apv_j = get_apv(strip_j)
+            local_unmapped_i = strip_i - (apv_i * APV_OFFSET)
+            local_unmapped_j = strip_j - (apv_j * APV_OFFSET)
+            y_i = global_mapping_y(local_unmapped_i, apv_i)
+            y_j = global_mapping_y(local_unmapped_j, apv_j)
+            dir_i = get_direction(y_i, apv_i)
+            dir_j = get_direction(y_j, apv_j)
 
-                adc_max = max(adcs_i + adcs_j)
+            if (direction_to_enum(dir_i), direction_to_enum(dir_j)) not in INTERSECTING_PAIRS:
+                continue
 
-                GRID_LOCK.acquire()
-                PLANAR_GRID[x, y] += adc_max 
-                GRID_LOCK.release()
+            xy_pos = get_xy(apv_i, apv_j, y_i, y_j, dir_i, dir_j)
+
+            if not check_bounds(xy_pos):
+                bad_strips += 1
+                continue
+
+            adc_max = max(adcs_i + adcs_j)
+
+            x = int(xy_pos[0] * 2)
+            y = int(xy_pos[1] * 2)
+
+            GRID_LOCK.acquire()
+            GRID[y, x] += adc_max 
+            GRID_LOCK.release()
+
+    good_events = (end - start) - bad_events
+    print(f"good_events: {good_events}, bad_events: {bad_events}, bad_strips: {bad_strips}")
 
 def thread_loop():
     while True:
         current_job = JOB_QUEUE.get()
+        print("Got new job!")
 
         try:
             if current_job is None:
@@ -174,7 +267,6 @@ def main():
         return
 
     filepath = sys.argv[1]
-
     file = uproot.open(filepath)
     tree = file[TREE_NAME]
     df = tree.arrays(BRANCHES, library="np")
@@ -191,7 +283,7 @@ def main():
         start = k
         end = min(start + EVENT_BATCH_SIZE, event_amount)
 
-        JOB_QUEUE.put((job, (df, start, end)))
+        JOB_QUEUE.put((job_cylindrical, (df, start, end)))
 
     JOB_QUEUE.join()
 
@@ -201,7 +293,7 @@ def main():
     for t in thread_pool:
         t.join()
 
-    plt.imshow(PLANAR_GRID)
+    plt.imshow(GRID, origin="lower")
     plt.show()
 
 if __name__ == "__main__":
